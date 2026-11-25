@@ -95,26 +95,63 @@ async function fbDeleteDoc(colName, id) {
   try { await deleteDoc(doc(db, colName, id)); return true; }
   catch (e) { console.error("delete doc error", colName, id, e); return false; }
 }
-// Suma los cambios de stock por producto (varias líneas del mismo producto en un pedido).
+// Suma los cambios de stock por producto Y por modelo/foto (varias líneas iguales en un pedido).
 function sumDeltas(deltas) {
   const m = {};
-  deltas.forEach(({ id, qtyChange }) => { if (qtyChange) m[id] = (m[id] || 0) + qtyChange; });
-  return Object.entries(m).filter(([, v]) => v !== 0);
+  deltas.forEach(({ id, qtyChange, variantFp, variantIdx }) => {
+    if (!qtyChange) return;
+    const k = id + "|" + (variantFp || (typeof variantIdx === "number" ? "i" + variantIdx : ""));
+    if (!m[k]) m[k] = { id, variantFp: variantFp || null, variantIdx: typeof variantIdx === "number" ? variantIdx : -1, qtyChange: 0 };
+    m[k].qtyChange += qtyChange;
+  });
+  return Object.values(m).filter((d) => d.qtyChange !== 0);
 }
-// Ajusta el stock de forma ATÓMICA: lee el valor real en la base de datos y escribe SOLO el campo qty.
-// Así nunca se pisa con un número viejo guardado en la pantalla de otra persona.
-// qtyChange positivo descuenta; negativo devuelve. Devuelve el stock nuevo, o null si falló.
-async function fbAdjustStock(id, qtyChange, baseQty) {
+// ¿El producto lleva stock por foto? (override con lista vqty alineada con sus fotos, 2 o más)
+function hasVariantStock(ov) {
+  return !!ov && Array.isArray(ov.vqty) && Array.isArray(ov.photos) && ov.vqty.length >= 2 && ov.vqty.length === ov.photos.length;
+}
+// Posición de la foto/modelo de un ítem dentro de las fotos actuales del producto (por huella; si no, por índice). -1 si no aplica.
+function resolveVIdx(ov, fp, idx) {
+  if (!hasVariantStock(ov)) return -1;
+  if (fp) { const i = ov.photos.findIndex((p) => photoFp(typeof p === "string" ? p : p && p.img) === fp); if (i >= 0) return i; }
+  return typeof idx === "number" && idx >= 0 && idx < ov.vqty.length ? idx : -1;
+}
+// Ajusta el stock de forma ATÓMICA: lee el valor real en la base de datos y escribe SOLO campos de stock.
+// Si el producto lleva stock por foto, descuenta de ESA foto y el total (qty) pasa a ser la suma.
+// qtyChange positivo descuenta; negativo devuelve. Devuelve { qty, vqty } nuevos, o null si falló.
+async function fbAdjustStock(id, qtyChange, baseQty, variantFp, variantIdx) {
   try {
     const ref = doc(db, "overrides", id);
     return await runTransaction(db, async (tx) => {
       const snap = await tx.get(ref);
-      const current = numOr(snap.exists() ? snap.data().qty : undefined, baseQty);
+      const data = snap.exists() ? snap.data() : {};
+      const vIdx = resolveVIdx(data, variantFp, variantIdx);
+      if (vIdx >= 0) {
+        const arr = data.vqty.map((n) => Math.max(0, Number(n) || 0));
+        arr[vIdx] = Math.max(0, arr[vIdx] - qtyChange);
+        const total = arr.reduce((t, n) => t + n, 0);
+        tx.set(ref, { vqty: arr, qty: total }, { merge: true });
+        return { qty: total, vqty: arr };
+      }
+      const current = numOr(data.qty, baseQty);
       const next = Math.max(0, current - qtyChange);
       tx.set(ref, { qty: next }, { merge: true });
-      return next;
+      return { qty: next };
     });
   } catch (e) { console.error("adjust stock error", id, e); return null; }
+}
+// Aplica una lista de cambios de stock y devuelve [{ id, res }] (res null si falló).
+async function runStockDeltas(deltas, products) {
+  return Promise.all(sumDeltas(deltas).map(async (d) => {
+    const pm = products.find((p) => p.id === d.id);
+    const res = await fbAdjustStock(d.id, d.qtyChange, pm ? pm.qty : 0, d.variantFp, d.variantIdx);
+    return { id: d.id, res };
+  }));
+}
+function mergeStockResults(prev, results) {
+  const next = { ...prev };
+  results.forEach(({ id, res }) => { if (res) next[id] = { ...(next[id] || {}), qty: res.qty, ...(res.vqty ? { vqty: res.vqty } : {}) }; });
+  return next;
 }
 // Miniatura liviana de una foto (data URL). Nunca falla ni se queda colgada: si algo sale mal devuelve null.
 // Se usa para no guardar la foto completa dentro de cada pedido (los pedidos tienen un límite de 1 MB).
@@ -645,7 +682,8 @@ function ProductCard({ product, photos, cart, onAdd, onRemove, isWishlisted, onT
       </div>
     );
   }
-  const normed = normPhotos(photos);
+  const vq = product.vqty && product.vqty.length === (photos || []).length ? product.vqty : null;
+  const normed = normPhotos(photos).map((p, i) => (vq ? { ...p, available: vq[i] > 0, qty: vq[i] } : p));
   const hasPhotos = normed.length > 0;
   const firstAvailableIdx = normed.findIndex((p) => p.available);
   const [selIdx, setSelIdx] = useState(firstAvailableIdx >= 0 ? firstAvailableIdx : 0);
@@ -655,7 +693,7 @@ function ProductCard({ product, photos, cart, onAdd, onRemove, isWishlisted, onT
   const cartKey = `${product.id}::${variantIdx}`;
   const cartQty = (cart[cartKey] && cart[cartKey].qty) || 0;
   const reservedForProduct = Object.values(cart).reduce((s, v) => s + (v.productId === product.id ? v.qty : 0), 0);
-  const atStockMax = reservedForProduct >= product.qty;
+  const atStockMax = vq && variantIdx >= 0 ? cartQty >= (vq[variantIdx] || 0) : reservedForProduct >= product.qty;
   const selectedVariant = hasPhotos ? normed[selIdx] : null;
   const variantOut = selectedVariant && !selectedVariant.available;
   const canOrder = product.qty > 0 && !variantOut;
@@ -684,7 +722,11 @@ function ProductCard({ product, photos, cart, onAdd, onRemove, isWishlisted, onT
               Agotado
             </span>
           )}
-          {product.qty > 0 && product.qty <= 2 && (
+          {vq && selectedVariant && selectedVariant.qty > 0 && selectedVariant.qty <= 2 ? (
+            <span style={{ background: "rgba(226,179,75,0.9)", color: "#1a1400", fontSize: 10, fontWeight: 700, padding: "2px 7px", borderRadius: 6 }}>
+              ¡Últimas {selectedVariant.qty} de este modelo!
+            </span>
+          ) : !vq && product.qty > 0 && product.qty <= 2 && (
             <span style={{ background: "rgba(226,179,75,0.9)", color: "#1a1400", fontSize: 10, fontWeight: 700, padding: "2px 7px", borderRadius: 6 }}>
               ¡Últimas {product.qty}!
             </span>
@@ -765,7 +807,7 @@ function CartDrawer({ open, onClose, cart, products, onQty, onSend, whatsappNumb
   const [sending, setSending] = useState(false);
   if (!open) return null;
   const items = Object.entries(cart).map(([key, entry]) => ({
-    key, product: products.find((p) => p.id === entry.productId), qty: entry.qty, variantImg: entry.variantImg,
+    key, product: products.find((p) => p.id === entry.productId), qty: entry.qty, variantImg: entry.variantImg, variantIdx: entry.variantIdx,
   })).filter((i) => i.product && i.qty > 0);
   const total = items.reduce((s, i) => s + i.product.price * i.qty, 0);
 
@@ -812,9 +854,9 @@ function CartDrawer({ open, onClose, cart, products, onQty, onSend, whatsappNumb
               Todavía no agregaste productos.
             </div>
           )}
-          {items.map(({ key, product, qty, variantImg }) => {
+          {items.map(({ key, product, qty, variantImg, variantIdx }) => {
             const reservedOther = Object.entries(cart).reduce((s, [k, v]) => s + (k !== key && v.productId === product.id ? v.qty : 0), 0);
-            const atMax = qty + reservedOther >= product.qty;
+            const atMax = product.vqty && variantIdx >= 0 ? qty >= (product.vqty[variantIdx] || 0) : qty + reservedOther >= product.qty;
             return (
             <div key={key} style={{ display: "flex", gap: 10, alignItems: "center", paddingBottom: 10, borderBottom: "1px solid #202023" }}>
               {variantImg && (
@@ -1529,8 +1571,9 @@ function ClientCatalog({ products, overrides, cart, setCart, whatsappNumbers, on
   const addOne = (productId, variantIdx, variantImg) => setCart((c) => {
     const key = `${productId}::${variantIdx}`;
     const product = products.find((p) => p.id === productId);
-    const stockLimit = product ? product.qty : Infinity;
-    const reserved = Object.values(c).reduce((s, v) => s + (v.productId === productId ? v.qty : 0), 0);
+    const perVariant = !!(product && product.vqty && variantIdx >= 0);
+    const stockLimit = product ? (perVariant ? (product.vqty[variantIdx] || 0) : product.qty) : Infinity;
+    const reserved = perVariant ? ((c[key] && c[key].qty) || 0) : Object.values(c).reduce((s, v) => s + (v.productId === productId ? v.qty : 0), 0);
     if (reserved >= stockLimit) {
       if (onToast) onToast("Alcanzaste el stock disponible de este producto.");
       return c;
@@ -1555,8 +1598,9 @@ function ClientCatalog({ products, overrides, cart, setCart, whatsappNumbers, on
     const entry = c[key];
     if (!entry) return c;
     const product = products.find((p) => p.id === entry.productId);
-    const stockLimit = product ? product.qty : Infinity;
-    const reservedOther = Object.entries(c).reduce((s, [k, v]) => s + (k !== key && v.productId === entry.productId ? v.qty : 0), 0);
+    const perVariant = !!(product && product.vqty && entry.variantIdx >= 0);
+    const stockLimit = product ? (perVariant ? (product.vqty[entry.variantIdx] || 0) : product.qty) : Infinity;
+    const reservedOther = perVariant ? 0 : Object.entries(c).reduce((s, [k, v]) => s + (k !== key && v.productId === entry.productId ? v.qty : 0), 0);
     const capped = Math.max(0, Math.min(qty, stockLimit - reservedOther));
     if (capped < qty && onToast) onToast("Alcanzaste el stock disponible de este producto.");
     const next = { ...c };
@@ -1828,7 +1872,7 @@ function OrderCard({ o, overrides, clientes, onUpdate, onDelete, onDragStart, on
     const oldQty = o.items[idx].qty;
     const delta = qty - oldQty;
     const newItems = o.items.map((it, i) => (i === idx ? { ...it, qty } : it));
-    onUpdate(o.id, { items: newItems, total: recalcTotal(newItems), _stockDeltas: [{ id: o.items[idx].id, qtyChange: delta }] });
+    onUpdate(o.id, { items: newItems, total: recalcTotal(newItems), _stockDeltas: [{ id: o.items[idx].id, qtyChange: delta, variantFp: o.items[idx].variantFp, variantIdx: o.items[idx].variantIdx }] });
   };
 
   const removeItem = (idx) => {
@@ -1839,7 +1883,7 @@ function OrderCard({ o, overrides, clientes, onUpdate, onDelete, onDragStart, on
     }
     if (!window.confirm("¿Quitar este producto del pedido? " + (!locked ? "La cantidad se devolverá al stock." : ""))) return;
     const newItems = o.items.filter((_, i) => i !== idx);
-    onUpdate(o.id, { items: newItems, total: recalcTotal(newItems), _stockDeltas: [{ id: it.id, qtyChange: -it.qty }] });
+    onUpdate(o.id, { items: newItems, total: recalcTotal(newItems), _stockDeltas: [{ id: it.id, qtyChange: -it.qty, variantFp: it.variantFp, variantIdx: it.variantIdx }] });
   };
 
   return (
@@ -2011,17 +2055,9 @@ function AdminPedidos({ orders, setOrders, clientes, setClientes, overrides, set
 
   const applyStockDeltas = async (deltas) => {
     // qtyChange positivo descuenta del stock; negativo lo devuelve
-    const results = await Promise.all(sumDeltas(deltas).map(async ([id, qtyChange]) => {
-      const productMatch = products.find((p) => p.id === id);
-      const newQty = await fbAdjustStock(id, qtyChange, productMatch ? productMatch.qty : 0);
-      return { id, newQty };
-    }));
-    setOverrides((prev) => {
-      const next = { ...prev };
-      results.forEach(({ id, newQty }) => { if (newQty !== null) next[id] = { ...(next[id] || {}), qty: newQty }; });
-      return next;
-    });
-    const failed = results.filter((r) => r.newQty === null);
+    const results = await runStockDeltas(deltas, products);
+    setOverrides((prev) => mergeStockResults(prev, results));
+    const failed = results.filter((r) => !r.res);
     if (failed.length > 0) window.alert("No se pudo actualizar el stock de algunos productos. Revisa tu conexión y corrígelo manualmente en la pestaña Productos.");
     return failed.length === 0;
   };
@@ -2051,7 +2087,7 @@ function AdminPedidos({ orders, setOrders, clientes, setClientes, overrides, set
     if (!window.confirm("¿Eliminar este pedido? Esta acción no se puede deshacer.")) return;
     const current = orders.find((o) => o.id === id);
     if (current && !isLockedStatus(current.status)) {
-      await applyStockDeltas(current.items.map((it) => ({ id: it.id, qtyChange: -it.qty })));
+      await applyStockDeltas(current.items.map((it) => ({ id: it.id, qtyChange: -it.qty, variantFp: it.variantFp, variantIdx: it.variantIdx })));
     }
     setOrders((prev) => prev.filter((o) => o.id !== id));
     fbDeleteDoc("orders", id);
@@ -2237,8 +2273,10 @@ function PhotoCropModal({ image, onClose, onApply }) {
   );
 }
 
-function ProductPhotosModal({ product, photos, onClose, onSave }) {
-  const [list, setList] = useState(normPhotos(photos));
+function ProductPhotosModal({ product, photos, vqty, onClose, onSave }) {
+  const initPer = Array.isArray(vqty) && vqty.length >= 2 && vqty.length === (photos || []).length;
+  const [list, setList] = useState(normPhotos(photos).map((p, i) => ({ ...p, qty: initPer ? Math.max(0, Number(vqty[i]) || 0) : 0 })));
+  const [perPhoto, setPerPhoto] = useState(initPer);
   const [pasteFlash, setPasteFlash] = useState(false);
   const [cropIndex, setCropIndex] = useState(null);
   const MAXP = 15;
@@ -2251,7 +2289,7 @@ function ProductPhotosModal({ product, photos, onClose, onSave }) {
     const arr = Array.from(files).slice(0, MAXP - listRef.current.length);
     if (arr.length === 0) return;
     const resized = await Promise.all(arr.map((f) => resizeImage(f, 900, 0.78)));
-    setList((l) => [...l, ...resized.map((img) => ({ img, available: true }))]);
+    setList((l) => [...l, ...resized.map((img) => ({ img, available: true, qty: 0 }))]);
   };
 
   const handleSave = () => {
@@ -2260,8 +2298,12 @@ function ProductPhotosModal({ product, photos, onClose, onSave }) {
       alert("Estas fotos ocupan demasiado espacio para guardarse juntas (límite técnico de Firebase). Quita alguna foto o vuelve a agregar menos por ahora.");
       return;
     }
-    onSave(list);
+    const per = perPhoto && list.length >= 2;
+    const vq = per ? list.map((p) => Math.max(0, Math.floor(Number(p.qty) || 0))) : null;
+    onSave(list.map((p, i) => ({ img: p.img, available: per ? vq[i] > 0 : p.available })), vq);
   };
+  const setPhotoQty = (i, v) => setList((l) => l.map((p, j) => j === i ? { ...p, qty: v === "" ? "" : Math.max(0, Math.floor(Number(v) || 0)) } : p));
+  const perTotal = list.reduce((t, p) => t + (Number(p.qty) || 0), 0);
 
   useEffect(() => {
     const onPaste = (e) => {
@@ -2297,12 +2339,26 @@ function ProductPhotosModal({ product, photos, onClose, onSave }) {
         <div style={{ fontSize: 11.5, color: "#6a94c9", marginBottom: 12 }}>
           Si el producto tiene varios modelos/diseños, sube una foto por cada uno — el cliente podrá elegir cuál quiere, y puedes marcar cada modelo como agotado por separado.
         </div>
+        {list.length >= 2 && (
+          <div style={{ background: "#1a1a1c", border: "1px solid #2a2a2e", borderRadius: 10, padding: "9px 11px", marginBottom: 12 }}>
+            <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12.5, fontWeight: 600, cursor: "pointer" }}>
+              <input type="checkbox" checked={perPhoto} onChange={(e) => setPerPhoto(e.target.checked)} />
+              Stock por foto (cada modelo con su cantidad)
+            </label>
+            {perPhoto && (
+              <div style={{ fontSize: 11.5, color: "#9a9994", marginTop: 6 }}>
+                Escribe la cantidad debajo de cada foto. <b style={{ color: "#e2823c" }}>Stock total del producto = {perTotal}</b> (la suma). Cada pedido descuenta del modelo elegido, y un modelo en 0 aparece agotado.
+                {!initPer && <span style={{ color: "#e2b34b" }}> Al activarlo, las cantidades empiezan en 0: repártelas antes de guardar (hoy el producto tiene {product.qty}).</span>}
+              </div>
+            )}
+          </div>
+        )}
         <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 8, marginBottom: 12 }}>
           {list.map((p, i) => (
             <div key={i} style={{ position: "relative", aspectRatio: "1", borderRadius: 8, overflow: "hidden", background: "#0f0f10" }}>
-              <img src={p.img} style={{ width: "100%", height: "100%", objectFit: "cover", opacity: p.available ? 1 : 0.35 }} />
-              {!p.available && (
-                <div style={{ position: "absolute", inset: 0, display: "flex", alignItems: "center", justifyContent: "center" }}>
+              <img src={p.img} style={{ width: "100%", height: "100%", objectFit: "cover", opacity: (perPhoto && list.length >= 2 ? Number(p.qty) > 0 : p.available) ? 1 : 0.35 }} />
+              {(perPhoto && list.length >= 2 ? !(Number(p.qty) > 0) : !p.available) && (
+                <div style={{ position: "absolute", inset: 0, display: "flex", alignItems: "center", justifyContent: "center", pointerEvents: "none" }}>
                   <span style={{ background: "rgba(217,83,79,0.9)", color: "#fff", fontSize: 9.5, fontWeight: 700, padding: "2px 6px", borderRadius: 5 }}>AGOTADO</span>
                 </div>
               )}
@@ -2314,10 +2370,14 @@ function ProductPhotosModal({ product, photos, onClose, onSave }) {
                 style={{ position: "absolute", top: 3, right: 3, background: "rgba(0,0,0,0.7)", border: "none", borderRadius: 999, width: 20, height: 20, color: "#fff", display: "flex", alignItems: "center", justifyContent: "center" }}>
                 <X size={12} />
               </button>
-              <button onClick={() => toggleAvailable(i)} title={p.available ? "Marcar agotado" : "Marcar disponible"}
+              {perPhoto && list.length >= 2 && (
+                <input type="number" min="0" value={p.qty} onChange={(e) => setPhotoQty(i, e.target.value)} title="Cantidad disponible de este modelo"
+                  style={{ position: "absolute", bottom: 3, left: "50%", transform: "translateX(-50%)", width: 38, textAlign: "center", background: "rgba(0,0,0,0.85)", border: "1px solid #e2823c", borderRadius: 6, color: "#fff", fontSize: 12, fontWeight: 700, padding: "1px 2px" }} />
+              )}
+              {!(perPhoto && list.length >= 2) && <button onClick={() => toggleAvailable(i)} title={p.available ? "Marcar agotado" : "Marcar disponible"}
                 style={{ position: "absolute", bottom: 3, right: 3, background: p.available ? "rgba(63,174,106,0.85)" : "rgba(217,83,79,0.85)", border: "none", borderRadius: 999, width: 20, height: 20, color: "#fff", display: "flex", alignItems: "center", justifyContent: "center" }}>
                 {p.available ? <Check size={11} /> : <X size={11} />}
-              </button>
+              </button>}
             </div>
           ))}
           {list.length < MAXP && (
@@ -2917,6 +2977,12 @@ function AdminProductos({ products, setAddedProducts, overrides, setOverrides, c
                     );
                   }
                   case "qty":
+                    if (p.vqty) return (
+                      <button onClick={() => setPhotoTarget(p)} title={"Stock por foto: " + p.vqty.join(" + ") + ". Pulsa para editarlo en Fotos."}
+                        style={{ minWidth: 54, background: "#1a1a1c", border: "1px dashed #4a4a4e", color: "#f3f1ec", borderRadius: 6, padding: "4px 6px", fontSize: 12, textAlign: "left" }}>
+                        {p.qty} <span style={{ color: "#6a94c9", fontSize: 9.5 }}>Σ fotos</span>
+                      </button>
+                    );
                     return (
                       <input type="number" value={ov.qty !== undefined ? ov.qty : p.qty} title="Corrige aquí el stock disponible"
                         onChange={(e) => updateOverride(p.id, { qty: e.target.value === "" ? "" : Number(e.target.value) })}
@@ -3149,9 +3215,15 @@ function AdminProductos({ products, setAddedProducts, overrides, setOverrides, c
         </div>
       )}
       {photoTarget && (
-        <ProductPhotosModal product={photoTarget} photos={(overrides[photoTarget.id] || {}).photos || []}
+        <ProductPhotosModal product={photoTarget} photos={(overrides[photoTarget.id] || {}).photos || []} vqty={(overrides[photoTarget.id] || {}).vqty}
           onClose={() => setPhotoTarget(null)}
-          onSave={(list) => { updateOverride(photoTarget.id, { photos: list }); setPhotoTarget(null); }} />
+          onSave={(list, vq) => {
+            const wasPer = hasVariantStock(overrides[photoTarget.id]);
+            const patch = { photos: list };
+            if (vq) { patch.vqty = vq; patch.qty = vq.reduce((t, n) => t + n, 0); }
+            else if (wasPer) { patch.vqty = null; patch.qty = photoTarget.qty; } // se apaga: queda el total que había
+            updateOverride(photoTarget.id, patch); setPhotoTarget(null);
+          }} />
       )}
       {showNew && (
         <NewProductModal costDefaults={costDefaults} onClose={() => setShowNew(false)} defaultSection={sectionFilter === "todas" ? "ruedas" : sectionFilter}
@@ -4527,7 +4599,8 @@ function App() {
       return {
         ...p, code, diameter, name, logo, color,
         section: sectionOf({ ...p, section: ov.section !== undefined ? ov.section : p.section }),
-        price: numOr(ov.price, p.price), qty: numOr(ov.qty, p.qty),
+        price: numOr(ov.price, p.price), qty: hasVariantStock(ov) ? ov.vqty.reduce((t, n) => t + Math.max(0, Number(n) || 0), 0) : numOr(ov.qty, p.qty),
+        vqty: hasVariantStock(ov) ? ov.vqty.map((n) => Math.max(0, Number(n) || 0)) : undefined,
         sizeTag: fieldsChanged ? sizeTagOf(diameter) : p.sizeTag,
         colorTags: fieldsChanged ? colorTagsOf(color) : p.colorTags,
         brandTag: fieldsChanged ? brandTagOf(logo) : p.brandTag,
@@ -4540,26 +4613,18 @@ function App() {
   }, [addedProducts, overrides]);
 
   const applyStockDeltasTop = async (deltas) => {
-    const results = await Promise.all(sumDeltas(deltas).map(async ([id, qtyChange]) => {
-      const productMatch = allProducts.find((p) => p.id === id);
-      const newQty = await fbAdjustStock(id, qtyChange, productMatch ? productMatch.qty : 0);
-      return { id, newQty };
-    }));
-    setOverrides((prev) => {
-      const next = { ...prev };
-      results.forEach(({ id, newQty }) => { if (newQty !== null) next[id] = { ...(next[id] || {}), qty: newQty }; });
-      return next;
-    });
+    const results = await runStockDeltas(deltas, allProducts);
+    setOverrides((prev) => mergeStockResults(prev, results));
     // Esperar aquí (y no dejar la escritura "en el aire") evita que se corte si el navegador
     // pasa a segundo plano al abrir WhatsApp justo después.
-    return results.every((r) => r.newQty !== null);
+    return results.every((r) => !!r.res);
   };
 
   const submitOrder = async (items, total, numberChoice) => {
     // En el pedido se guarda una miniatura liviana de cada foto, no la foto completa (límite de 1 MB por pedido).
     const thumbs = await Promise.all(items.map(({ variantImg }) => makeThumb(variantImg)));
     const fps = items.map(({ variantImg }) => photoFp(variantImg));
-    const orderItems = items.map(({ product, qty }, idx) => ({
+    const orderItems = items.map(({ product, qty, variantIdx }, idx) => ({
       id: product.id,
       code: product.code || "",
       diameter: product.diameter || "",
@@ -4570,6 +4635,7 @@ function App() {
       qty,
       variantImg: thumbs[idx] || null,
       variantFp: fps[idx] || null,
+      variantIdx: typeof variantIdx === "number" ? variantIdx : -1,
     }));
     const order = {
       id: "P" + Date.now().toString().slice(-8),
@@ -4600,7 +4666,7 @@ function App() {
       return false;
     }
 
-    const stockOk = await applyStockDeltasTop(orderItems.map((it) => ({ id: it.id, qtyChange: it.qty })));
+    const stockOk = await applyStockDeltasTop(orderItems.map((it) => ({ id: it.id, qtyChange: it.qty, variantFp: it.variantFp, variantIdx: it.variantIdx })));
     if (!stockOk) console.error("El pedido se guardó pero no se pudo descontar el stock de algún producto:", order.id);
     setOrders((prev) => (prev.some((o) => o.id === order.id) ? prev : [...prev, order]));
     setCart({});
